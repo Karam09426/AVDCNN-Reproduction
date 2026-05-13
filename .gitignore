@@ -1,0 +1,27 @@
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Generated experiment artifacts
+generated/
+generated_*/
+checkpoints/
+
+# Raw datasets and downloaded archives
+Data/
+*.zip
+
+# Paper PDFs and large local documents
+*.pdf
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local notes superseded by README
+procedure.md

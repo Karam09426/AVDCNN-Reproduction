@@ -1,0 +1,45 @@
+seed: 1337
+
+preprocess:
+  sample_rate: 16000
+  stft_window_ms: 32
+  overlap_ratio: 0.375
+  context_frames: 2
+  n_fft: 512
+  mouth_height: 16
+  mouth_width: 24
+  video_fps: 50
+  eps: 1.0e-8
+
+model:
+  audio_input_shape: [1, 257, 5]
+  visual_input_shape: [3, 80, 24]
+  audio_output_dim: 257
+  visual_output_dim: 1152
+  audio_conv:
+    conv1_filters: 10
+    conv1_kernel: [12, 2]
+    pool_kernel: [2, 1]
+    conv2_filters: 4
+    conv2_kernel: [5, 1]
+  visual_conv:
+    conv1_filters: 12
+    conv1_kernel: [15, 2]
+    conv2_filters: 10
+    conv2_kernel: [7, 2]
+    conv3_filters: 6
+    conv3_kernel: [3, 2]
+    output_pool: [10, 15]
+  fusion:
+    fc1: 1000
+    fc2: 800
+    dropout: 0.1
+
+train:
+  batch_size: 2
+  epochs: 100
+  learning_rate: 0.001
+  optimizer: rmsprop
+  visual_loss_weight: 0.01
+  num_workers: 0
+  checkpoint_dir: checkpoints
