@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import soundfile as sf
+from tqdm import tqdm
 
 from .preprocess import PreprocessConfig, build_context, log_power_spectrum_with_stats
 
@@ -44,7 +45,7 @@ def main() -> None:
         pairs = list_media_pairs(speaker_dir)
         if args.limit is not None:
             pairs = pairs[: args.limit]
-        for utterance_id, wav_path, video_path in pairs:
+        for utterance_id, wav_path, video_path in tqdm(pairs, desc=f"prepare {speaker}"):
             record = prepare_pair(
                 speaker=speaker,
                 utterance_id=utterance_id,
@@ -200,6 +201,7 @@ class MouthCropper:
     def __init__(self, config: PreprocessConfig, mode: str = "auto") -> None:
         self.config = config
         self.face_mesh = None
+        self.method = "fixed"
         if mode == "auto":
             try:
                 import mediapipe as mp  # type: ignore[import-not-found]
@@ -211,7 +213,9 @@ class MouthCropper:
                     min_detection_confidence=0.5,
                     min_tracking_confidence=0.5,
                 )
-            except ImportError:
+                self.method = "mediapipe"
+            except Exception as exc:
+                print(f"MediaPipe mouth crop unavailable ({exc}); falling back to fixed crop.")
                 self.face_mesh = None
 
     def crop(self, frame_bgr: np.ndarray) -> np.ndarray:
