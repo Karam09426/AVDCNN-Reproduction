@@ -65,6 +65,23 @@ $env:PYTHONPATH='src'
 python -m pytest
 ```
 
+## Streamlit Control Panel
+
+Start the one-click experiment dashboard:
+
+```powershell
+$env:PYTHONPATH='src'
+streamlit run src/avdcnn/dashboard.py
+```
+
+The dashboard can:
+
+- preprocess TMSV data with adjustable speaker/limit/SNR settings
+- edit common training hyperparameters
+- train ADCNN and AVDCNN
+- batch-evaluate both models
+- display summary metrics and loss curves
+
 ## Prepare Data
 
 Generate a small SP01 feature set and train/valid/test manifests:
@@ -244,6 +261,7 @@ Source files in `src/avdcnn/`:
 - `evaluate.py`: computes SI-SDR, waveform MSE, log-spectrum MSE, and saves spectrogram comparison plots.
 - `batch_evaluate.py`: runs ADCNN and AVDCNN on every test manifest record and writes per-utterance and mean metrics.
 - `plot_history.py`: plots training and validation loss curves from `history.csv`.
+- `dashboard.py`: Streamlit control panel for one-click preprocessing, training, evaluation, and quick hyperparameter changes.
 - `losses.py`: multitask MSE loss.
 - `utils.py`: YAML loading and reproducibility helpers.
 
