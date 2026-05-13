@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -56,6 +57,17 @@ def main() -> None:
     with col4:
         all_clicked = st.button("Run All", type="primary", use_container_width=True)
 
+    st.subheader("Dashboard Utilities")
+    util_col1, util_col2, util_col3 = st.columns(3)
+    with util_col1:
+        clear_clicked = st.button("Clear Dashboard Results", use_container_width=True)
+    with util_col2:
+        plot_model = st.selectbox("Spectrogram model", ["avdcnn", "adcnn"], index=0)
+    with util_col3:
+        plot_record_index = st.number_input("Test record index", min_value=0, value=0, step=1)
+
+    plot_clicked = st.button("Draw Selected Test Spectrogram", use_container_width=True)
+
     runtime_config = {
         "train.batch_size": int(batch_size),
         "train.epochs": int(epochs),
@@ -77,6 +89,12 @@ def main() -> None:
     if evaluate_clicked or all_clicked:
         run_batch_evaluate(test_manifest, checkpoint_dir, eval_dir, int(epochs))
         plot_histories(checkpoint_dir, output_dir)
+
+    if clear_clicked:
+        clear_dashboard_results(output_dir, eval_dir)
+
+    if plot_clicked:
+        run_single_spectrogram(test_manifest, checkpoint_dir, output_dir, plot_model, int(plot_record_index), int(epochs))
 
     show_status(output_dir, checkpoint_dir, eval_dir)
 
@@ -151,6 +169,79 @@ def run_batch_evaluate(test_manifest: Path, checkpoint_dir: str, eval_dir: str, 
     run_command(command, "Batch evaluation")
 
 
+def run_single_spectrogram(
+    test_manifest: Path,
+    checkpoint_dir: str,
+    output_dir: str,
+    model_type: str,
+    record_index: int,
+    epochs: int,
+) -> None:
+    checkpoint = find_checkpoint(PROJECT_ROOT / checkpoint_dir / model_type, model_type, epochs)
+    record = read_manifest_record(test_manifest, record_index)
+    utterance_id = record.get("utterance_id", f"record_{record_index:04d}")
+    single_dir = PROJECT_ROOT / output_dir / "dashboard_single"
+    single_dir.mkdir(parents=True, exist_ok=True)
+    output_prefix = single_dir / f"{utterance_id}_{model_type}"
+    spectrum_path = output_prefix.with_suffix(".npy")
+    wav_path = output_prefix.with_suffix(".wav")
+    metrics_path = output_prefix.with_name(f"{output_prefix.name}_metrics.csv")
+    plot_path = output_prefix.with_name(f"{output_prefix.name}_spectrogram.png")
+
+    st.info(f"Using {model_type.upper()} checkpoint: {checkpoint}")
+    run_command(
+        [
+            sys.executable,
+            "-m",
+            "avdcnn.enhance",
+            "--checkpoint",
+            str(checkpoint),
+            "--manifest-record",
+            str(test_manifest),
+            "--record-index",
+            str(record_index),
+            "--output",
+            str(spectrum_path),
+            "--wav-output",
+            str(wav_path),
+        ],
+        f"Enhancing {utterance_id} with {model_type.upper()}",
+    )
+    run_command(
+        [
+            sys.executable,
+            "-m",
+            "avdcnn.evaluate",
+            "--manifest-record",
+            str(test_manifest),
+            "--record-index",
+            str(record_index),
+            "--enhanced-wav",
+            str(wav_path),
+            "--enhanced-spectrum",
+            str(spectrum_path),
+            "--output-csv",
+            str(metrics_path),
+            "--plot-output",
+            str(plot_path),
+        ],
+        f"Drawing spectrogram for {utterance_id}",
+    )
+    if plot_path.exists():
+        st.image(str(plot_path), caption=f"{utterance_id} {model_type.upper()} spectrogram")
+
+
+def read_manifest_record(manifest_path: Path, record_index: int) -> dict[str, str]:
+    import json
+
+    lines = [line for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not lines:
+        raise ValueError(f"Manifest is empty: {manifest_path}")
+    if record_index >= len(lines):
+        raise IndexError(f"Record index {record_index} is out of range for {manifest_path} with {len(lines)} records")
+    return json.loads(lines[record_index])
+
+
 def find_checkpoint(directory: Path, model_type: str, preferred_epoch: int) -> Path:
     preferred = directory / f"{model_type}_epoch_{preferred_epoch:03d}.pt"
     if preferred.exists():
@@ -188,6 +279,40 @@ def plot_histories(checkpoint_dir: str, output_dir: str) -> None:
             str(output),
         ]
         run_command(command, f"Plotting {model_type.upper()} history")
+
+
+def clear_dashboard_results(output_dir: str, eval_dir: str) -> None:
+    targets = [
+        PROJECT_ROOT / eval_dir,
+        PROJECT_ROOT / output_dir / "dashboard_single",
+        PROJECT_ROOT / output_dir / "adcnn_loss_curve.png",
+        PROJECT_ROOT / output_dir / "avdcnn_loss_curve.png",
+    ]
+    removed: list[str] = []
+    for target in targets:
+        if not is_safe_dashboard_target(target):
+            st.warning(f"Skipped unsafe cleanup target: {target}")
+            continue
+        if target.is_dir():
+            shutil.rmtree(target)
+            removed.append(str(target.relative_to(PROJECT_ROOT)))
+        elif target.is_file():
+            target.unlink()
+            removed.append(str(target.relative_to(PROJECT_ROOT)))
+    if removed:
+        st.success("Cleared dashboard results: " + ", ".join(removed))
+    else:
+        st.info("No dashboard result files were found to clear.")
+
+
+def is_safe_dashboard_target(path: Path) -> bool:
+    resolved = path.resolve()
+    project = PROJECT_ROOT.resolve()
+    if not resolved.is_relative_to(project):
+        return False
+    forbidden_names = {"Data", "features", "manifests", "checkpoints", "src", "tests", "configs"}
+    relative_parts = resolved.relative_to(project).parts
+    return not any(part in forbidden_names for part in relative_parts)
 
 
 def patch_config(config_path: Path, updates: dict[str, int | float | str]) -> None:

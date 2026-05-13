@@ -51,6 +51,7 @@ def main() -> None:
             enhanced = model(audio).cpu().numpy()
         else:
             enhanced = model(audio, visual)["audio"].cpu().numpy()
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     np.save(args.output, enhanced)
 
     if args.wav_output:
