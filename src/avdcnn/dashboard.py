@@ -131,8 +131,10 @@ def run_train(model_type: str, config_path: Path, train_manifest: Path, valid_ma
 
 
 def run_batch_evaluate(test_manifest: Path, checkpoint_dir: str, eval_dir: str, epochs: int) -> None:
-    adcnn = PROJECT_ROOT / checkpoint_dir / "adcnn" / f"adcnn_epoch_{epochs:03d}.pt"
-    avdcnn = PROJECT_ROOT / checkpoint_dir / "avdcnn" / f"avdcnn_epoch_{epochs:03d}.pt"
+    adcnn = find_checkpoint(PROJECT_ROOT / checkpoint_dir / "adcnn", "adcnn", epochs)
+    avdcnn = find_checkpoint(PROJECT_ROOT / checkpoint_dir / "avdcnn", "avdcnn", epochs)
+    st.info(f"Using ADCNN checkpoint: {adcnn}")
+    st.info(f"Using AVDCNN checkpoint: {avdcnn}")
     command = [
         sys.executable,
         "-m",
@@ -147,6 +149,27 @@ def run_batch_evaluate(test_manifest: Path, checkpoint_dir: str, eval_dir: str, 
         eval_dir,
     ]
     run_command(command, "Batch evaluation")
+
+
+def find_checkpoint(directory: Path, model_type: str, preferred_epoch: int) -> Path:
+    preferred = directory / f"{model_type}_epoch_{preferred_epoch:03d}.pt"
+    if preferred.exists():
+        return preferred
+
+    candidates = sorted(directory.glob(f"{model_type}_epoch_*.pt"), key=checkpoint_epoch)
+    if not candidates:
+        raise FileNotFoundError(f"No {model_type.upper()} checkpoints found in {directory}")
+
+    latest = candidates[-1]
+    st.warning(f"{preferred.name} was not found. Falling back to latest checkpoint: {latest.name}")
+    return latest
+
+
+def checkpoint_epoch(path: Path) -> int:
+    try:
+        return int(path.stem.rsplit("_", 1)[-1])
+    except ValueError:
+        return -1
 
 
 def plot_histories(checkpoint_dir: str, output_dir: str) -> None:
