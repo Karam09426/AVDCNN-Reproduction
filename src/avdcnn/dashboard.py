@@ -10,6 +10,12 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+try:
+    from .metrics import optional_metric_status
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from avdcnn.metrics import optional_metric_status
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -66,7 +72,11 @@ def main() -> None:
     with util_col3:
         plot_record_index = st.number_input("Test record index", min_value=0, value=0, step=1)
 
-    plot_clicked = st.button("Draw Selected Test Spectrogram", use_container_width=True)
+    plot_col1, plot_col2 = st.columns(2)
+    with plot_col1:
+        plot_clicked = st.button("Draw Selected Test Spectrogram", use_container_width=True)
+    with plot_col2:
+        visual_reconstruct_clicked = st.button("Draw Visual Reconstruction", use_container_width=True)
 
     runtime_config = {
         "train.batch_size": int(batch_size),
@@ -96,6 +106,10 @@ def main() -> None:
     if plot_clicked:
         run_single_spectrogram(test_manifest, checkpoint_dir, output_dir, plot_model, int(plot_record_index), int(epochs))
 
+    if visual_reconstruct_clicked:
+        run_visual_reconstruction(test_manifest, checkpoint_dir, output_dir, int(plot_record_index), int(epochs))
+
+    show_metric_status()
     show_status(output_dir, checkpoint_dir, eval_dir)
 
 
@@ -231,6 +245,48 @@ def run_single_spectrogram(
         st.image(str(plot_path), caption=f"{utterance_id} {model_type.upper()} spectrogram")
 
 
+def run_visual_reconstruction(
+    test_manifest: Path,
+    checkpoint_dir: str,
+    output_dir: str,
+    record_index: int,
+    epochs: int,
+) -> None:
+    checkpoint = find_checkpoint(PROJECT_ROOT / checkpoint_dir / "avdcnn", "avdcnn", epochs)
+    record = read_manifest_record(test_manifest, record_index)
+    utterance_id = record.get("utterance_id", f"record_{record_index:04d}")
+    single_dir = PROJECT_ROOT / output_dir / "dashboard_single"
+    single_dir.mkdir(parents=True, exist_ok=True)
+    output_prefix = single_dir / f"{utterance_id}_avdcnn_visual"
+    plot_path = output_prefix.with_name(f"{output_prefix.name}_reconstruction.png")
+    metrics_path = output_prefix.with_name(f"{output_prefix.name}_metrics.csv")
+
+    st.info(f"Using AVDCNN checkpoint: {checkpoint}")
+    run_command(
+        [
+            sys.executable,
+            "-m",
+            "avdcnn.visual_reconstruct",
+            "--checkpoint",
+            str(checkpoint),
+            "--manifest-record",
+            str(test_manifest),
+            "--record-index",
+            str(record_index),
+            "--output",
+            str(plot_path),
+            "--metrics-csv",
+            str(metrics_path),
+        ],
+        f"Drawing visual reconstruction for {utterance_id}",
+    )
+    if plot_path.exists():
+        st.image(str(plot_path), caption=f"{utterance_id} AVDCNN visual reconstruction")
+    if metrics_path.exists():
+        st.write("Visual reconstruction metrics")
+        st.dataframe(pd.read_csv(metrics_path).tail(5), use_container_width=True)
+
+
 def read_manifest_record(manifest_path: Path, record_index: int) -> dict[str, str]:
     import json
 
@@ -358,7 +414,14 @@ def show_status(output_dir: str, checkpoint_dir: str, eval_dir: str) -> None:
     metrics_path = PROJECT_ROOT / eval_dir / "summary_metrics.csv"
     if metrics_path.exists():
         st.write("Summary metrics")
-        st.dataframe(pd.read_csv(metrics_path), use_container_width=True)
+        summary_df = pd.read_csv(metrics_path)
+        st.dataframe(summary_df, use_container_width=True)
+        perceptual_cols = [column for column in summary_df.columns if column.endswith("_pesq") or column.endswith("_stoi")]
+        if perceptual_cols:
+            st.write("PESQ / STOI metrics")
+            st.dataframe(summary_df[["utterance_id", *perceptual_cols]], use_container_width=True)
+        else:
+            st.info("No PESQ/STOI columns found yet. Run Batch Evaluate after installing optional metric packages.")
     else:
         st.info("No summary metrics found yet.")
 
@@ -381,6 +444,24 @@ def show_status(output_dir: str, checkpoint_dir: str, eval_dir: str) -> None:
     rows = [{"path": str(path.relative_to(PROJECT_ROOT)), "size": path.stat().st_size} for path in files if path.is_file()][:20]
     if rows:
         st.dataframe(pd.DataFrame(rows), use_container_width=True)
+
+
+def show_metric_status() -> None:
+    st.subheader("Metric Availability")
+    status = optional_metric_status()
+    rows = [
+        {
+            "metric": "PESQ",
+            "available": status["pesq"],
+            "notes": "Requires package 'pesq'. On Windows/Python 3.13 it may need Microsoft C++ Build Tools.",
+        },
+        {
+            "metric": "STOI",
+            "available": status["pystoi"],
+            "notes": "Requires package 'pystoi'.",
+        },
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
+from .metrics import mse, perceptual_metrics, si_sdr
 from .preprocess import PreprocessConfig
 
 
@@ -40,6 +41,9 @@ def main() -> None:
         "noisy_wave_mse": mse(noisy, clean),
         "enhanced_wave_mse": mse(enhanced, clean),
     }
+    warn_once: set[str] = set()
+    metrics.update(perceptual_metrics(noisy, clean, clean_sr, "noisy", warn_once))
+    metrics.update(perceptual_metrics(enhanced, clean, clean_sr, "enhanced", warn_once))
     if args.enhanced_spectrum:
         clean_spectrum = np.load(record["clean_audio"]).astype("float32")
         enhanced_spectrum = np.load(args.enhanced_spectrum).astype("float32")
@@ -64,19 +68,6 @@ def load_record(value: str, record_index: int = 0) -> dict[str, str]:
 def align_waveforms(*waveforms: np.ndarray) -> tuple[np.ndarray, ...]:
     min_len = min(len(waveform) for waveform in waveforms)
     return tuple(np.asarray(waveform[:min_len], dtype=np.float32) for waveform in waveforms)
-
-
-def si_sdr(estimate: np.ndarray, reference: np.ndarray, eps: float = 1.0e-8) -> float:
-    estimate = estimate - estimate.mean()
-    reference = reference - reference.mean()
-    projection = np.dot(estimate, reference) * reference / (np.dot(reference, reference) + eps)
-    noise = estimate - projection
-    ratio = (np.sum(projection**2) + eps) / (np.sum(noise**2) + eps)
-    return float(10.0 * np.log10(ratio))
-
-
-def mse(a: np.ndarray, b: np.ndarray) -> float:
-    return float(np.mean((a - b) ** 2))
 
 
 def write_metrics(path: Path, metrics: dict[str, float | str]) -> None:

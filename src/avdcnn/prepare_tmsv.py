@@ -201,6 +201,10 @@ class MouthCropper:
     def __init__(self, config: PreprocessConfig, mode: str = "auto") -> None:
         self.config = config
         self.face_mesh = None
+        self.face_cascade = None
+        self.last_face_box: tuple[int, int, int, int] | None = None
+        self.frame_index = 0
+        self.face_detect_interval = 12
         self.method = "fixed"
         if mode == "auto":
             try:
@@ -217,10 +221,21 @@ class MouthCropper:
             except Exception as exc:
                 print(f"MediaPipe mouth crop unavailable ({exc}); falling back to fixed crop.")
                 self.face_mesh = None
+            cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+            cascade = cv2.CascadeClassifier(str(cascade_path))
+            if not cascade.empty():
+                self.face_cascade = cascade
+                if self.method == "fixed":
+                    self.method = "opencv_haar"
 
     def crop(self, frame_bgr: np.ndarray) -> np.ndarray:
+        self.frame_index += 1
         if self.face_mesh is not None:
             crop = self._crop_with_face_mesh(frame_bgr)
+            if crop is not None:
+                return crop
+        if self.face_cascade is not None:
+            crop = self._crop_with_opencv_face(frame_bgr)
             if crop is not None:
                 return crop
         return crop_lower_face(frame_bgr, self.config)
@@ -247,6 +262,46 @@ class MouthCropper:
             return None
         return resize_mouth_crop(frame_bgr[y0:y1, x0:x1], self.config)
 
+    def _crop_with_opencv_face(self, frame_bgr: np.ndarray) -> np.ndarray | None:
+        if self.face_cascade is None:
+            return None
+        height, width = frame_bgr.shape[:2]
+        should_detect = self.last_face_box is None or self.frame_index % self.face_detect_interval == 1
+        if should_detect:
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+            scale = min(1.0, 640.0 / width)
+            if scale < 1.0:
+                gray_for_detection = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            else:
+                gray_for_detection = gray
+            detect_height, detect_width = gray_for_detection.shape[:2]
+            min_size = (max(40, detect_width // 8), max(40, detect_height // 8))
+            faces = self.face_cascade.detectMultiScale(gray_for_detection, scaleFactor=1.1, minNeighbors=5, minSize=min_size)
+            if len(faces):
+                x, y, w, h = max(faces, key=lambda box: box[2] * box[3])
+                if scale < 1.0:
+                    inv_scale = 1.0 / scale
+                    x, y, w, h = int(x * inv_scale), int(y * inv_scale), int(w * inv_scale), int(h * inv_scale)
+                self.last_face_box = (int(x), int(y), int(w), int(h))
+
+        if self.last_face_box is not None:
+            x, y, w, h = self.last_face_box
+        else:
+            return None
+
+        # The TMSV videos are frontal face recordings. Crop the lower-middle face
+        # relative to the detected face box so the fallback captures lips instead
+        # of the eyes/nose when MediaPipe is unavailable.
+        x0 = int(x + w * 0.24)
+        x1 = int(x + w * 0.78)
+        y0 = int(y + h * 0.58)
+        y1 = int(y + h * 0.90)
+        x0 = max(0, min(width - 1, x0))
+        x1 = max(x0 + 1, min(width, x1))
+        y0 = max(0, min(height - 1, y0))
+        y1 = max(y0 + 1, min(height, y1))
+        return resize_mouth_crop(frame_bgr[y0:y1, x0:x1], self.config)
+
 
 def load_mouth_frames(video_path: Path, cropper: MouthCropper) -> np.ndarray:
     capture = cv2.VideoCapture(str(video_path))
@@ -267,10 +322,10 @@ def load_mouth_frames(video_path: Path, cropper: MouthCropper) -> np.ndarray:
 
 def crop_lower_face(frame_bgr: np.ndarray, config: PreprocessConfig) -> np.ndarray:
     height, width = frame_bgr.shape[:2]
-    x0 = int(width * 0.30)
-    x1 = int(width * 0.70)
-    y0 = int(height * 0.52)
-    y1 = int(height * 0.78)
+    x0 = int(width * 0.24)
+    x1 = int(width * 0.78)
+    y0 = int(height * 0.58)
+    y1 = int(height * 0.90)
     crop = frame_bgr[y0:y1, x0:x1]
     return resize_mouth_crop(crop, config)
 

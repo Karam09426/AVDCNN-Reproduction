@@ -11,7 +11,8 @@ import torch
 from tqdm import tqdm
 
 from .data import _audio_to_channels_first, _visual_to_channels_first
-from .evaluate import align_waveforms, mse, si_sdr
+from .evaluate import align_waveforms
+from .metrics import mse, perceptual_metrics, si_sdr
 from .model import ADCNN, AVDCNN, AVDCNNConfig
 from .preprocess import PreprocessConfig, reconstruct_waveform
 
@@ -36,6 +37,7 @@ def main() -> None:
     avdcnn_model = load_model(Path(args.avdcnn_checkpoint), args.device)
 
     rows: list[dict[str, float | str]] = []
+    warn_once: set[str] = set()
     for index, record in enumerate(tqdm(records, desc="batch evaluate")):
         utterance_id = record.get("utterance_id", f"record_{index:04d}")
         adcnn_prefix = output_dir / f"{utterance_id}_adcnn"
@@ -51,19 +53,21 @@ def main() -> None:
         clean, noisy, adcnn_wav, avdcnn_wav = align_waveforms(clean, noisy, adcnn_wav, avdcnn_wav)
 
         clean_spectrum = np.load(record["clean_audio"]).astype("float32")
-        rows.append(
-            {
-                "utterance_id": utterance_id,
-                "noisy_si_sdr": si_sdr(noisy, clean),
-                "adcnn_si_sdr": si_sdr(adcnn_wav, clean),
-                "avdcnn_si_sdr": si_sdr(avdcnn_wav, clean),
-                "noisy_wave_mse": mse(noisy, clean),
-                "adcnn_wave_mse": mse(adcnn_wav, clean),
-                "avdcnn_wave_mse": mse(avdcnn_wav, clean),
-                "adcnn_log_spectrum_mse": spectrum_mse(adcnn_spectrum, clean_spectrum),
-                "avdcnn_log_spectrum_mse": spectrum_mse(avdcnn_spectrum, clean_spectrum),
-            }
-        )
+        row: dict[str, float | str] = {
+            "utterance_id": utterance_id,
+            "noisy_si_sdr": si_sdr(noisy, clean),
+            "adcnn_si_sdr": si_sdr(adcnn_wav, clean),
+            "avdcnn_si_sdr": si_sdr(avdcnn_wav, clean),
+            "noisy_wave_mse": mse(noisy, clean),
+            "adcnn_wave_mse": mse(adcnn_wav, clean),
+            "avdcnn_wave_mse": mse(avdcnn_wav, clean),
+            "adcnn_log_spectrum_mse": spectrum_mse(adcnn_spectrum, clean_spectrum),
+            "avdcnn_log_spectrum_mse": spectrum_mse(avdcnn_spectrum, clean_spectrum),
+        }
+        row.update(perceptual_metrics(noisy, clean, clean_sr, "noisy", warn_once))
+        row.update(perceptual_metrics(adcnn_wav, clean, clean_sr, "adcnn", warn_once))
+        row.update(perceptual_metrics(avdcnn_wav, clean, clean_sr, "avdcnn", warn_once))
+        rows.append(row)
 
     summary = summarize(rows)
     write_csv(output_dir / "per_utterance_metrics.csv", rows)
@@ -127,7 +131,7 @@ def summarize(rows: list[dict[str, float | str]]) -> dict[str, float | str]:
     summary: dict[str, float | str] = {"utterance_id": "mean"}
     numeric_keys = [key for key, value in rows[0].items() if isinstance(value, (int, float))]
     for key in numeric_keys:
-        summary[key] = float(np.mean([float(row[key]) for row in rows]))
+        summary[key] = float(np.nanmean([float(row[key]) for row in rows]))
     return summary
 
 

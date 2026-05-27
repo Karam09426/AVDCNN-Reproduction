@@ -53,6 +53,7 @@ def main() -> None:
             enhanced = model(audio, visual)["audio"].cpu().numpy()
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     np.save(args.output, enhanced)
+    print(f"Saved enhanced spectrum: {Path(args.output).resolve()}")
 
     if args.wav_output:
         noisy_phase_path = args.noisy_phase or record.get("noisy_phase")
@@ -68,6 +69,7 @@ def main() -> None:
         waveform = reconstruct_waveform(enhanced_log_power, noisy_phase[:frame_count], PreprocessConfig())
         Path(args.wav_output).parent.mkdir(parents=True, exist_ok=True)
         sf.write(args.wav_output, waveform, PreprocessConfig().sample_rate)
+        print(f"Saved enhanced wav: {Path(args.wav_output).resolve()}")
 
 
 def load_record(value: str, record_index: int = 0) -> dict[str, str]:
