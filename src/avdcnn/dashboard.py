@@ -34,7 +34,21 @@ def main() -> None:
         st.header("Preprocess")
         speakers_text = st.text_input("Speakers", "SP01")
         limit_text = st.text_input("Limit per speaker", "", help="Leave empty for all utterances.")
-        snr_db = st.number_input("SNR dB", value=0.0, step=1.0)
+        snr_db_text = st.text_input("SNR dB values", "0", help="Space-separated values, e.g. 5 0 -5.")
+        noise_dir = st.text_input("Noise dir", "Noise/train", help="Optional. Leave empty to use white noise.")
+        available_noise_files = list_noise_files(noise_dir)
+        noise_type_options = ["All noise types", *list_noise_types(available_noise_files)]
+        selected_noise_type = st.selectbox("Noise type", noise_type_options, index=0)
+        filtered_noise_files = filter_noise_files(available_noise_files, selected_noise_type)
+        if noise_dir.strip():
+            st.caption(f"Available noise files: {len(filtered_noise_files)} / {len(available_noise_files)}")
+        noise_mode = st.selectbox("Noise mode", ["Random from selected type", "Selected noise file"], index=0)
+        noise_file = ""
+        if noise_mode == "Selected noise file":
+            if filtered_noise_files:
+                noise_file = st.selectbox("Noise file", filtered_noise_files, format_func=format_noise_file_option)
+            else:
+                st.info("No noise files found. Fill Noise dir first, or select All noise types.")
         mouth_crop = st.selectbox("Mouth crop", ["auto", "fixed"], index=0)
         overwrite = st.checkbox("Overwrite generated features", value=False)
 
@@ -72,11 +86,13 @@ def main() -> None:
     with util_col3:
         plot_record_index = st.number_input("Test record index", min_value=0, value=0, step=1)
 
-    plot_col1, plot_col2 = st.columns(2)
+    plot_col1, plot_col2, plot_col3 = st.columns(3)
     with plot_col1:
         plot_clicked = st.button("Draw Selected Test Spectrogram", use_container_width=True)
     with plot_col2:
         visual_reconstruct_clicked = st.button("Draw Visual Reconstruction", use_container_width=True)
+    with plot_col3:
+        metric_bar_clicked = st.button("Draw Metric Comparison Bars", use_container_width=True)
 
     runtime_config = {
         "train.batch_size": int(batch_size),
@@ -87,7 +103,7 @@ def main() -> None:
     }
 
     if preprocess_clicked or all_clicked:
-        run_preprocess(data_root, output_dir, speakers_text, limit_text, snr_db, mouth_crop, overwrite)
+        run_preprocess(data_root, output_dir, speakers_text, limit_text, snr_db_text, noise_dir, selected_noise_type, noise_file, mouth_crop, overwrite)
 
     if train_clicked or all_clicked:
         patch_config(config_path, runtime_config)
@@ -109,6 +125,9 @@ def main() -> None:
     if visual_reconstruct_clicked:
         run_visual_reconstruction(test_manifest, checkpoint_dir, output_dir, int(plot_record_index), int(epochs))
 
+    if metric_bar_clicked:
+        draw_metric_comparison_bars(eval_dir)
+
     show_metric_status()
     show_status(output_dir, checkpoint_dir, eval_dir)
 
@@ -118,11 +137,17 @@ def run_preprocess(
     output_dir: str,
     speakers_text: str,
     limit_text: str,
-    snr_db: float,
+    snr_db_text: str,
+    noise_dir: str,
+    noise_type: str,
+    noise_file: str,
     mouth_crop: str,
     overwrite: bool,
 ) -> None:
     speakers = [speaker.strip() for speaker in speakers_text.split() if speaker.strip()]
+    snr_values = [value.strip() for value in snr_db_text.split() if value.strip()]
+    if not snr_values:
+        snr_values = ["0"]
     command = [
         sys.executable,
         "-m",
@@ -134,15 +159,63 @@ def run_preprocess(
         "--speakers",
         *speakers,
         "--snr-db",
-        str(snr_db),
+        *snr_values,
         "--mouth-crop",
         mouth_crop,
     ]
+    if noise_file.strip():
+        command += ["--noise-file", noise_file.strip()]
+    elif noise_dir.strip():
+        command += ["--noise-dir", noise_dir.strip()]
+        if noise_type != "All noise types":
+            command += ["--noise-type", noise_type]
     if limit_text.strip():
         command += ["--limit", limit_text.strip()]
     if overwrite:
         command.append("--overwrite")
     run_command(command, "Preprocessing")
+
+
+def list_noise_files(noise_dir: str) -> list[str]:
+    if not noise_dir.strip():
+        return []
+    root = Path(noise_dir.strip())
+    if not root.is_absolute():
+        root = PROJECT_ROOT / root
+    if not root.exists():
+        return []
+    extensions = {".wav", ".flac", ".ogg", ".mp3"}
+    return [str(path) for path in sorted(root.rglob("*")) if path.is_file() and path.suffix.lower() in extensions]
+
+
+def list_noise_types(noise_files: list[str]) -> list[str]:
+    counts: dict[str, int] = {}
+    for file_name in noise_files:
+        noise_type = noise_type_from_file(Path(file_name))
+        counts[noise_type] = counts.get(noise_type, 0) + 1
+    return [name for name, _ in sorted(counts.items())]
+
+
+def filter_noise_files(noise_files: list[str], selected_noise_type: str) -> list[str]:
+    if selected_noise_type == "All noise types":
+        return noise_files
+    return [file_name for file_name in noise_files if noise_type_from_file(Path(file_name)) == selected_noise_type]
+
+
+def noise_type_from_file(path: Path) -> str:
+    head, separator, tail = path.stem.rpartition("_")
+    if separator and tail.isdigit():
+        return head
+    return path.stem
+
+
+def format_noise_file_option(value: str) -> str:
+    path = Path(value)
+    try:
+        relative = path.relative_to(PROJECT_ROOT)
+    except ValueError:
+        relative = path
+    return f"{noise_type_from_file(path)} | {relative}"
 
 
 def run_train(model_type: str, config_path: Path, train_manifest: Path, valid_manifest: Path) -> None:
@@ -337,6 +410,73 @@ def plot_histories(checkpoint_dir: str, output_dir: str) -> None:
         run_command(command, f"Plotting {model_type.upper()} history")
 
 
+def draw_metric_comparison_bars(eval_dir: str) -> None:
+    metrics_path = PROJECT_ROOT / eval_dir / "summary_metrics.csv"
+    if not metrics_path.exists():
+        st.error(f"No summary metrics found: {metrics_path}. Run Batch Evaluate first.")
+        return
+    summary = pd.read_csv(metrics_path)
+    if summary.empty:
+        st.error(f"Summary metrics is empty: {metrics_path}")
+        return
+
+    output_path = PROJECT_ROOT / eval_dir / "metric_comparison_bars.png"
+    plot_metric_bars(summary.iloc[0].to_dict(), output_path)
+    st.success(f"Metric comparison bars saved: {output_path.relative_to(PROJECT_ROOT)}")
+    st.image(str(output_path), caption="Noisy / ADCNN / AVDCNN metric comparison")
+
+
+def plot_metric_bars(summary: dict[str, object], output_path: Path) -> None:
+    import matplotlib.pyplot as plt
+
+    metric_groups = [
+        (
+            "SI-SDR (dB, higher is better)",
+            [("Noisy", "noisy_si_sdr"), ("ADCNN", "adcnn_si_sdr"), ("AVDCNN", "avdcnn_si_sdr")],
+        ),
+        (
+            "Waveform MSE (lower is better)",
+            [("Noisy", "noisy_wave_mse"), ("ADCNN", "adcnn_wave_mse"), ("AVDCNN", "avdcnn_wave_mse")],
+        ),
+        (
+            "Log-spectrum MSE (lower is better)",
+            [("ADCNN", "adcnn_log_spectrum_mse"), ("AVDCNN", "avdcnn_log_spectrum_mse")],
+        ),
+        (
+            "STOI (higher is better)",
+            [("Noisy", "noisy_stoi"), ("ADCNN", "adcnn_stoi"), ("AVDCNN", "avdcnn_stoi")],
+        ),
+        (
+            "PESQ (higher is better)",
+            [("Noisy", "noisy_pesq"), ("ADCNN", "adcnn_pesq"), ("AVDCNN", "avdcnn_pesq")],
+        ),
+    ]
+    available_groups = []
+    for title, items in metric_groups:
+        values = [(label, float(summary[key])) for label, key in items if key in summary and pd.notna(summary[key])]
+        if values:
+            available_groups.append((title, values))
+    if not available_groups:
+        raise ValueError("No supported metric columns found in summary_metrics.csv")
+
+    fig, axes = plt.subplots(1, len(available_groups), figsize=(4.2 * len(available_groups), 4.4), constrained_layout=True)
+    if len(available_groups) == 1:
+        axes = [axes]
+    colors = {"Noisy": "#8a8f98", "ADCNN": "#2d73b9", "AVDCNN": "#d95f02"}
+    for axis, (title, values) in zip(axes, available_groups):
+        labels = [label for label, _ in values]
+        numbers = [number for _, number in values]
+        axis.bar(labels, numbers, color=[colors.get(label, "#4c78a8") for label in labels])
+        axis.set_title(title)
+        axis.grid(axis="y", alpha=0.25)
+        for index, number in enumerate(numbers):
+            axis.text(index, number, f"{number:.4g}", ha="center", va="bottom" if number >= 0 else "top", fontsize=9)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=180)
+    plt.close(fig)
+
+
 def clear_dashboard_results(output_dir: str, eval_dir: str) -> None:
     targets = [
         PROJECT_ROOT / eval_dir,
@@ -422,6 +562,9 @@ def show_status(output_dir: str, checkpoint_dir: str, eval_dir: str) -> None:
             st.dataframe(summary_df[["utterance_id", *perceptual_cols]], use_container_width=True)
         else:
             st.info("No PESQ/STOI columns found yet. Run Batch Evaluate after installing optional metric packages.")
+        metric_bar_image = PROJECT_ROOT / eval_dir / "metric_comparison_bars.png"
+        if metric_bar_image.exists():
+            st.image(str(metric_bar_image), caption="Noisy / ADCNN / AVDCNN metric comparison")
     else:
         st.info("No summary metrics found yet.")
 

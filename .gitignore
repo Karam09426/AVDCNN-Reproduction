@@ -12,6 +12,11 @@ checkpoints/
 
 # Raw datasets and downloaded archives
 Data/
+external_datasets/
+Noise/**/*.wav
+Noise/**/*.flac
+Noise/**/*.mp3
+Noise/**/*.ogg
 *.zip
 
 # Paper PDFs and large local documents

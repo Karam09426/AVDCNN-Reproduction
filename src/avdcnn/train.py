@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 from torch.nn import functional as F
+from torch.optim import lr_scheduler
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
@@ -33,7 +34,8 @@ def main() -> None:
 
     model_config = AVDCNNConfig.from_dict(config["model"])
     model = build_model(args.model, model_config).to(args.device)
-    optimizer = torch.optim.RMSprop(model.parameters(), lr=float(train_cfg["learning_rate"]))
+    optimizer = build_optimizer(model, train_cfg)
+    scheduler = build_scheduler(optimizer, train_cfg)
 
     train_loader = DataLoader(
         FeatureManifestDataset(args.train_manifest),
@@ -80,24 +82,59 @@ def main() -> None:
 
         train_metrics = average_metrics(running, len(train_loader))
         valid_metrics = evaluate(args.model, model, valid_loader, args.device, visual_weight) if valid_loader else {}
-        append_history(log_path, epoch, train_metrics, valid_metrics)
+        current_lr = float(optimizer.param_groups[0]["lr"])
+        append_history(log_path, epoch, train_metrics, valid_metrics, current_lr)
         torch.save(
             {
                 "epoch": epoch,
                 "model_type": args.model,
                 "model": model.state_dict(),
+                "optimizer": train_cfg.get("optimizer", "adamw"),
+                "learning_rate": current_lr,
                 "config": config,
                 "train_loss": train_metrics["loss"],
                 "valid_loss": valid_metrics.get("loss"),
             },
             checkpoint_dir / f"{args.model}_epoch_{epoch:03d}.pt",
         )
+        if scheduler is not None:
+            scheduler.step()
 
 
 def build_model(model_type: str, config: AVDCNNConfig) -> torch.nn.Module:
     if model_type == "adcnn":
         return ADCNN(config)
     return AVDCNN(config)
+
+
+def build_optimizer(model: torch.nn.Module, train_cfg: dict) -> torch.optim.Optimizer:
+    optimizer_name = str(train_cfg.get("optimizer", "adamw")).lower()
+    learning_rate = float(train_cfg["learning_rate"])
+    if optimizer_name == "rmsprop":
+        return torch.optim.RMSprop(model.parameters(), lr=learning_rate)
+    if optimizer_name == "adamw":
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=learning_rate,
+            weight_decay=float(train_cfg.get("weight_decay", 1.0e-2)),
+        )
+    raise ValueError(f"Unsupported optimizer: {optimizer_name}")
+
+
+def build_scheduler(
+    optimizer: torch.optim.Optimizer,
+    train_cfg: dict,
+) -> lr_scheduler.LRScheduler | None:
+    scheduler_name = str(train_cfg.get("lr_scheduler", "cosine")).lower()
+    if scheduler_name in {"", "none", "off"}:
+        return None
+    if scheduler_name == "cosine":
+        return lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=int(train_cfg["epochs"]),
+            eta_min=float(train_cfg.get("eta_min", 1.0e-6)),
+        )
+    raise ValueError(f"Unsupported lr_scheduler: {scheduler_name}")
 
 
 def compute_loss(
@@ -160,10 +197,27 @@ def average_metrics(total: dict[str, float], count: int) -> dict[str, float]:
 def write_history_header(path: Path) -> None:
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["epoch", "train_loss", "train_audio_loss", "train_visual_loss", "valid_loss", "valid_audio_loss", "valid_visual_loss"])
+        writer.writerow(
+            [
+                "epoch",
+                "train_loss",
+                "train_audio_loss",
+                "train_visual_loss",
+                "valid_loss",
+                "valid_audio_loss",
+                "valid_visual_loss",
+                "learning_rate",
+            ]
+        )
 
 
-def append_history(path: Path, epoch: int, train: dict[str, float], valid: dict[str, float]) -> None:
+def append_history(
+    path: Path,
+    epoch: int,
+    train: dict[str, float],
+    valid: dict[str, float],
+    learning_rate: float,
+) -> None:
     with path.open("a", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(
@@ -175,6 +229,7 @@ def append_history(path: Path, epoch: int, train: dict[str, float], valid: dict[
                 valid.get("loss"),
                 valid.get("audio_loss"),
                 valid.get("visual_loss"),
+                learning_rate,
             ]
         )
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import soundfile as sf
+from scipy import signal
 from tqdm import tqdm
 
 from .preprocess import PreprocessConfig, build_context, log_power_spectrum_with_stats
@@ -18,7 +19,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", default="generated", help="Directory for features and manifests.")
     parser.add_argument("--speakers", nargs="*", default=["SP01"], help="Speaker IDs to process, e.g. SP01 SP02.")
     parser.add_argument("--limit", type=int, help="Optional max utterances per speaker for quick smoke runs.")
-    parser.add_argument("--snr-db", type=float, default=0.0, help="White-noise SNR used to create noisy speech.")
+    parser.add_argument("--snr-db", type=float, nargs="+", default=[0.0], help="SNR value(s) used to create noisy speech, e.g. --snr-db 5 0 -5.")
+    parser.add_argument("--noise-dir", help="Optional directory of external noise audio files. If omitted, white noise is used.")
+    parser.add_argument("--noise-file", help="Optional single external noise audio file. Takes precedence over --noise-dir.")
+    parser.add_argument("--noise-type", help="Optional noise type prefix to select from --noise-dir, e.g. Babble or AirConditioner.")
     parser.add_argument("--valid-ratio", type=float, default=0.1)
     parser.add_argument("--test-ratio", type=float, default=0.1)
     parser.add_argument("--mouth-crop", choices=["auto", "fixed"], default="auto")
@@ -38,6 +42,12 @@ def main() -> None:
     feature_dir.mkdir(parents=True, exist_ok=True)
     manifest_dir.mkdir(parents=True, exist_ok=True)
     cropper = MouthCropper(config, args.mouth_crop)
+    noise_files = resolve_noise_files(args.noise_file, args.noise_dir, args.noise_type)
+    if args.noise_file:
+        print(f"noise_files=1 source={args.noise_file}")
+    elif args.noise_dir:
+        noise_type_msg = f" noise_type={args.noise_type}" if args.noise_type else ""
+        print(f"noise_files={len(noise_files)} source={args.noise_dir}{noise_type_msg}")
 
     records: list[dict[str, str]] = []
     for speaker in args.speakers:
@@ -46,19 +56,22 @@ def main() -> None:
         if args.limit is not None:
             pairs = pairs[: args.limit]
         for utterance_id, wav_path, video_path in tqdm(pairs, desc=f"prepare {speaker}"):
-            record = prepare_pair(
-                speaker=speaker,
-                utterance_id=utterance_id,
-                wav_path=wav_path,
-                video_path=video_path,
-                feature_dir=feature_dir,
-                config=config,
-                cropper=cropper,
-                snr_db=args.snr_db,
-                rng=rng,
-                overwrite=args.overwrite,
-            )
-            records.append(record)
+            for snr_db in args.snr_db:
+                noise_path = choose_noise_file(noise_files, rng)
+                record = prepare_pair(
+                    speaker=speaker,
+                    utterance_id=utterance_id,
+                    wav_path=wav_path,
+                    video_path=video_path,
+                    feature_dir=feature_dir,
+                    config=config,
+                    cropper=cropper,
+                    snr_db=snr_db,
+                    noise_path=noise_path,
+                    rng=rng,
+                    overwrite=args.overwrite,
+                )
+                records.append(record)
 
     if not records:
         raise RuntimeError("No utterances were prepared. Check --data-root and --speakers.")
@@ -102,10 +115,12 @@ def prepare_pair(
     config: PreprocessConfig,
     cropper: "MouthCropper",
     snr_db: float,
+    noise_path: Path | None,
     rng: np.random.Generator,
     overwrite: bool,
 ) -> dict[str, str]:
-    prefix = feature_dir / f"{utterance_id}_snr{snr_db:g}"
+    noise_id = sanitize_name(noise_path.stem) if noise_path else "white"
+    prefix = feature_dir / f"{utterance_id}_{noise_id}_snr{snr_db:g}"
     noisy_audio_path = prefix.with_name(f"{prefix.name}_noisy_audio.npy")
     clean_audio_path = prefix.with_name(f"{prefix.name}_clean_audio.npy")
     visual_path = prefix.with_name(f"{prefix.name}_visual.npy")
@@ -137,7 +152,7 @@ def prepare_pair(
         if sample_rate != config.sample_rate:
             raise ValueError(f"{wav_path} has sample rate {sample_rate}, expected {config.sample_rate}")
 
-        noisy_waveform = mix_white_noise(waveform, snr_db, rng)
+        noisy_waveform = mix_noise(waveform, snr_db, rng, noise_path, config.sample_rate)
         _, _, clean_mean, clean_std, clean_log_power = log_power_spectrum_with_stats(waveform, config)
         noisy_log, noisy_phase, noisy_mean, noisy_std, _ = log_power_spectrum_with_stats(noisy_waveform, config)
 
@@ -176,6 +191,9 @@ def prepare_pair(
         "noisy_log_std": str(noisy_std_path.resolve()),
         "clean_log_mean": str(clean_mean_path.resolve()),
         "clean_log_std": str(clean_std_path.resolve()),
+        "noise_type": noise_id,
+        "noise_path": str(noise_path.resolve()) if noise_path else "",
+        "snr_db": snr_db,
         "audio_target_norm": "clean_log_power_normalized_by_noisy_stats",
         "noisy_wav": str(noisy_wav_path.resolve()),
         "clean_wav": str(clean_wav_path.resolve()),
@@ -188,13 +206,96 @@ def ensure_mono(waveform: np.ndarray) -> np.ndarray:
     return waveform.mean(axis=1)
 
 
+def find_noise_files(noise_dir: Path) -> list[Path]:
+    if not noise_dir.exists():
+        raise FileNotFoundError(f"Noise directory does not exist: {noise_dir}")
+    extensions = {".wav", ".flac", ".ogg", ".mp3"}
+    files = sorted(path for path in noise_dir.rglob("*") if path.is_file() and path.suffix.lower() in extensions)
+    if not files:
+        raise FileNotFoundError(f"No noise audio files found under {noise_dir}. Expected one of: {sorted(extensions)}")
+    return files
+
+
+def resolve_noise_files(noise_file: str | None, noise_dir: str | None, noise_type: str | None) -> list[Path]:
+    if noise_file:
+        path = Path(noise_file)
+        if not path.exists() or not path.is_file():
+            raise FileNotFoundError(f"Noise file does not exist: {path}")
+        return [path]
+    if noise_dir:
+        files = find_noise_files(Path(noise_dir))
+        if noise_type:
+            selected_type = noise_type.strip().lower()
+            files = [path for path in files if noise_type_from_path(path).lower() == selected_type]
+            if not files:
+                raise FileNotFoundError(f"No noise files of type {noise_type!r} found under {noise_dir}.")
+        return files
+    return []
+
+
+def noise_type_from_path(path: Path) -> str:
+    stem = path.stem
+    head, separator, tail = stem.rpartition("_")
+    if separator and tail.isdigit():
+        return head
+    return stem
+
+
+def choose_noise_file(noise_files: list[Path], rng: np.random.Generator) -> Path | None:
+    if not noise_files:
+        return None
+    return noise_files[int(rng.integers(0, len(noise_files)))]
+
+
+def mix_noise(
+    waveform: np.ndarray,
+    snr_db: float,
+    rng: np.random.Generator,
+    noise_path: Path | None,
+    sample_rate: int,
+) -> np.ndarray:
+    if noise_path is None:
+        return mix_white_noise(waveform, snr_db, rng)
+    noise, noise_sample_rate = sf.read(noise_path, dtype="float32", always_2d=False)
+    noise = ensure_mono(noise)
+    if noise_sample_rate != sample_rate:
+        noise = resample_audio(noise, noise_sample_rate, sample_rate)
+    noise = fit_noise_length(noise, len(waveform), rng)
+    return mix_with_snr(waveform, noise, snr_db)
+
+
 def mix_white_noise(waveform: np.ndarray, snr_db: float, rng: np.random.Generator) -> np.ndarray:
     noise = rng.standard_normal(len(waveform)).astype("float32")
+    return mix_with_snr(waveform, noise, snr_db)
+
+
+def mix_with_snr(waveform: np.ndarray, noise: np.ndarray, snr_db: float) -> np.ndarray:
     signal_power = np.mean(waveform**2) + 1.0e-12
     noise_power = np.mean(noise**2) + 1.0e-12
     target_noise_power = signal_power / (10.0 ** (snr_db / 10.0))
     scaled_noise = noise * np.sqrt(target_noise_power / noise_power)
     return (waveform + scaled_noise).astype("float32")
+
+
+def fit_noise_length(noise: np.ndarray, target_length: int, rng: np.random.Generator) -> np.ndarray:
+    if len(noise) == 0:
+        raise ValueError("Noise waveform is empty.")
+    if len(noise) >= target_length:
+        start = int(rng.integers(0, len(noise) - target_length + 1))
+        return noise[start : start + target_length].astype("float32")
+    repeats = int(np.ceil(target_length / len(noise)))
+    return np.tile(noise, repeats)[:target_length].astype("float32")
+
+
+def resample_audio(waveform: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
+    gcd = np.gcd(source_rate, target_rate)
+    up = target_rate // gcd
+    down = source_rate // gcd
+    return signal.resample_poly(waveform, up, down).astype("float32")
+
+
+def sanitize_name(value: str) -> str:
+    return "".join(char if char.isalnum() or char in {"-", "_"} else "_" for char in value)[:80]
 
 
 class MouthCropper:
